@@ -2,12 +2,15 @@ import bisect
 import copy
 import json
 import math
+import time
+import os
 
 from fastapi import APIRouter
 from starlette.responses import StreamingResponse
 
+from data_handler.data_queries import DataQueriesInterface
 from data_store.dependencyTree import find_node_in_dependency_tree
-from . import db, validateDataset
+from . import db, validateDataset, dsp
 
 router = APIRouter()
 
@@ -28,37 +31,76 @@ def get_intervals(datasetId: str, \
         end = db[datasetId]['info']['intervalDomain'][1]
 
     def intervalGenerator():
+        timerStart = round(time.time() * 1000000)
+        intervalIdCheck = None
         yield '['
-        firstItem = True
-        for i in db[datasetId]['intervalIndex'].iterOverlap(begin, end):
-            intervalObj = db[datasetId]['intervals'][i.data]
-
-            # Filter by location
-            if location is not None and intervalObj['Location'] != location:
-                continue
-
-            # Filter by primitive
-            if primitive is not None and intervalObj['Primitive'] != primitive:
-                continue
-
-            # Filter by guid
-            if guid is not None and intervalObj['GUID'] != guid:
-                continue
-
-            # Filter by interval duration
-            if minDuration is not None or maxDuration is not None:
-                intervalLength = (intervalObj['leave']['Timestamp'] - intervalObj['enter']['Timestamp'])
-                if minDuration is not None and intervalLength < minDuration:
+        if location is not None and dsp.profiled_ds != dsp.SAT:
+            dqi = DataQueriesInterface()
+            eid = None
+            if dsp.profiled_ds == dsp.KDT:
+                eid = dqi.GetAttributeOfEvent(begin, location, "kd_tree")
+            elif dsp.profiled_ds == dsp.SGT:
+                eid = dqi.GetAttributeOfEvent(begin, location, "segment_tree")
+            elif dsp.profiled_ds == dsp.EKM:
+                eid = dqi.GetAttributeOfEvent(begin, location, "eseman_kdt")
+            elif dsp.profiled_ds == dsp.EKMTD:
+                eid = dqi.GetAttributeOfEvent(begin, location, "eseman_kdt_twod")
+            elif dsp.profiled_ds == dsp.AGC:
+                eid = dqi.GetAttributeOfEvent(begin, location, "agglomerative_clustering")
+            elif dsp.profiled_ds.startswith("db"):
+                eid = dsp.db_wrapper.db_get_attribute_of_event(begin, location)
+            fetchTimer = round(time.time() * 1000000)
+            if eid is not None:
+                # print("received event id: ", eid)
+                intervalObj = db[datasetId]['intervals'][eid]
+                yield json.dumps(intervalObj)
+                intervalIdCheck = eid
+            postProcessTimer = round(time.time() * 1000000)
+        else:
+            fetchTimer = round(time.time() * 1000000)
+            # if location is not None:
+            #     utilObject = db[datasetId]['sparseUtilizationList']['attribute']
+            #     utilList = utilObject.calcUtilizationForLocation(1, begin, end, location)
+            #     eid = int(utilList[0])
+            #     if eid > 0:
+            #         intervalIdCheck = str(eid)
+            #         intervalObj = db[datasetId]['intervals'][intervalIdCheck]
+            #         yield json.dumps(intervalObj)
+            # else:
+            firstItem = True
+            for i in db[datasetId]['intervalIndex'].iterOverlap(begin, end):
+                intervalObj = db[datasetId]['intervals'][i.data]
+                # Filter by location
+                if location is not None and intervalObj['Location'] != location:
                     continue
-                if maxDuration is not None and intervalLength > maxDuration:
+
+                # Filter by primitive
+                if primitive is not None and intervalObj['Primitive'] != primitive:
                     continue
 
-            # This interval has passed all filters; yield it
-            if not firstItem:
-                yield ','
-            yield json.dumps(intervalObj)
-            firstItem = False
+                # Filter by guid
+                if guid is not None and intervalObj['GUID'] != guid:
+                    continue
+
+                # Filter by interval duration
+                if minDuration is not None or maxDuration is not None:
+                    intervalLength = (intervalObj['leave']['Timestamp'] - intervalObj['enter']['Timestamp'])
+                    if minDuration is not None and intervalLength < minDuration:
+                        continue
+                    if maxDuration is not None and intervalLength > maxDuration:
+                        continue
+
+                # This interval has passed all filters; yield it
+                if not firstItem:
+                    yield ','
+                yield json.dumps(intervalObj)
+                firstItem = False
+                intervalIdCheck = i.data
+
+            postProcessTimer = round(time.time() * 1000000)
         yield ']'
+        if intervalIdCheck is not None:
+            print(datasetId, str(begin), str(location), str(intervalIdCheck), str(fetchTimer - timerStart), str(postProcessTimer - fetchTimer), "attribute", sep=",")
 
     return StreamingResponse(intervalGenerator(), media_type='application/json')
 
@@ -120,78 +162,90 @@ def intervalTrace(datasetId: str,
         return '"' + intervalObj['intervalId'] + '":' + json.dumps(result)
 
     def intervalGenerator():
-        yield '{"ancestors":{'
+        timerStart = round(time.time() * 1000000)
+        
+        if dsp.profiled_ds.startswith("db"):
+            yield dsp.db_wrapper.db_get_parent_child_trace(intervalId, begin, end)
+        else:            
+            yield '{"ancestors":{'
 
-        lastInterval = None
-        yieldComma = False
-        intervalObj = targetInterval = db[datasetId]['intervals'][intervalId]
+            lastInterval = None
+            yieldComma = False
+            intervalObj = targetInterval = db[datasetId]['intervals'][intervalId]
 
-        # First phase: from the targetInterval, rewind until we encounter
-        # an interval in the queried range (or we run out of intervals)
-        while intervalObj['parent'] is not None and intervalObj['enter']['Timestamp'] > end:
-            lastInterval = intervalObj
-            parentId = intervalObj['parent']
-            intervalObj = db[datasetId]['intervals'][parentId]
+            # First phase: from the targetInterval, rewind until we encounter
+            # an interval in the queried range (or we run out of intervals)
+            while intervalObj['parent'] is not None and intervalObj['enter']['Timestamp'] > end:
+                lastInterval = intervalObj
+                parentId = intervalObj['parent']
+                intervalObj = db[datasetId]['intervals'][parentId]
 
-        # Second phase: if we had to rewind, include the lastInterval to enable
-        # drawing offscreen lines to the right
-        if intervalObj != targetInterval:
-            yield format_interval(lastInterval, None)
-            yieldComma = True
+            # Second phase: if we had to rewind, include the lastInterval to enable
+            # drawing offscreen lines to the right
+            if intervalObj != targetInterval:
+                yield format_interval(lastInterval, None)
+                yieldComma = True
 
-        # Third phase: include intervals until we encounter one beyond
-        # the queried range (or we run out)
-        while intervalObj is not None and intervalObj['leave']['Timestamp'] >= begin:
-            if yieldComma:
-                yield ','
-            yieldComma = True
-            childId = lastInterval['intervalId'] if lastInterval is not None else None
-            yield format_interval(intervalObj, childId)
-            lastInterval = intervalObj
-            parentId = intervalObj['parent']
-            intervalObj = db[datasetId]['intervals'][parentId] if parentId is not None else None
-
-        # Fourth phase: if the last intervalObj was offscreen, we still want to
-        # include it to enable drawing a line offscreen to the left
-        if intervalObj is not None:
-            if yieldComma:
-                yield ','
-            yieldComma = True
-            childId = lastInterval['intervalId'] if lastInterval is not None else None
-            yield format_interval(intervalObj, childId)
-
-        # Start on descendants
-        yield '},"descendants":{'
-        childQueue = [intervalId]
-        yieldComma = False
-
-        while len(childQueue) > 0:
-            intervalObj = db[datasetId]['intervals'][childQueue.pop(0)]
-            # yield any interval where itself or its child (to allow offscreen
-            # lines to the left) is in the queried range
-            yieldThisInterval = False
-            if intervalObj['leave']['Timestamp'] >= begin:
-                yieldThisInterval = True
-            else:
-                for childId in intervalObj['children']:
-                    if db[datasetId]['intervals'][childId]['enter']['Timestamp'] >= begin:
-                        yieldThisInterval = True
-
-            if yieldThisInterval:
+            # Third phase: include intervals until we encounter one beyond
+            # the queried range (or we run out)
+            while intervalObj is not None and intervalObj['leave']['Timestamp'] >= begin:
                 if yieldComma:
                     yield ','
                 yieldComma = True
-                yield format_interval(intervalObj)
+                childId = lastInterval['intervalId'] if lastInterval is not None else None
+                yield format_interval(intervalObj, childId)
+                lastInterval = intervalObj
+                parentId = intervalObj['parent']
+                intervalObj = db[datasetId]['intervals'][parentId] if parentId is not None else None
 
-            # Only add children to the queue if this interval ends before the
-            # queried range does
-            if intervalObj['leave']['Timestamp'] <= end:
-                for childId in intervalObj['children']:
-                    if not childId in childQueue:
-                        childQueue.append(childId)
+            # Fourth phase: if the last intervalObj was offscreen, we still want to
+            # include it to enable drawing a line offscreen to the left
+            if intervalObj is not None:
+                if yieldComma:
+                    yield ','
+                yieldComma = True
+                childId = lastInterval['intervalId'] if lastInterval is not None else None
+                yield format_interval(intervalObj, childId)
 
-        # Finished
-        yield '}}'
+            # Start on descendants
+            yield '},"descendants":{'
+            childQueue = [intervalId]
+            yieldComma = False
+
+            while len(childQueue) > 0:
+                intervalObj = db[datasetId]['intervals'][childQueue.pop(0)]
+                # yield any interval where itself or its child (to allow offscreen
+                # lines to the left) is in the queried range
+                yieldThisInterval = False
+                if intervalObj['leave']['Timestamp'] >= begin:
+                    yieldThisInterval = True
+                else:
+                    for childId in intervalObj['children']:
+                        if db[datasetId]['intervals'][childId]['enter']['Timestamp'] >= begin:
+                            yieldThisInterval = True
+
+                if yieldThisInterval:
+                    if yieldComma:
+                        yield ','
+                    yieldComma = True
+                    yield format_interval(intervalObj)
+
+                # Only add children to the queue if this interval ends before the
+                # queried range does
+                if intervalObj['leave']['Timestamp'] <= end:
+                    for childId in intervalObj['children']:
+                        if not childId in childQueue:
+                            childQueue.append(childId)
+
+            # Finished
+            yield '}}'
+
+        timerEnd = round(time.time() * 1000000)
+
+        query_type = os.getenv('QUERY_TYPE', 'window')
+        if query_type == 'children':
+            print(datasetId, str(begin), str(end), intervalId, str(0), str(timerEnd - timerStart), 'neighbor', sep=",")
+        
 
     return StreamingResponse(intervalGenerator(), media_type='application/json')
 

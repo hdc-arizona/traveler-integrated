@@ -5,3 +5,16 @@ __pycache__
 .ipynb_checkpoints
 serve.log
 profiling_tools/_cCalcBin.*.so
+.idea
+.vscode
+node_modules
+package-lock.json
+package.json
+traveler-integrated.code-workspace
+data_handler/cgal_libs/cgal_server/agglomerate_clustering
+data_handler/cgal_libs/cgal_server/cgal_data_server
+data_handler/cgal_libs/cgal_server/cgal_server_check
+data_handler/cgal_libs/cgal_server/eseman_kdt
+data_handler/cgal_libs/cgal_server/fastcluster.o
+traveler39
+traveler_env

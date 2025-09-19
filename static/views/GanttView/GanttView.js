@@ -61,6 +61,14 @@ class GanttView extends ZoomableTimelineView { // abstracts a lot of common logi
     this.linkedState.on('verticalDomainChanged' + '.' + this.clipPathId, () => {
       this.updateDataIfNeeded();
     });
+    
+    if (window.location.search) {
+      const params = new URLSearchParams(window.location.search);
+      const selectedPrimitive = params.get('SELECTED_PRIMITIVE');
+      if (selectedPrimitive) {
+        this.linkedState.selectPrimitive(selectedPrimitive);
+      }
+    }
   }
 
   handleDestroyEvent() {
@@ -343,28 +351,128 @@ class GanttView extends ZoomableTimelineView { // abstracts a lot of common logi
     const canvas = this.d3el.select('canvas');
     const ctx = canvas.node().getContext('2d');
 
+    function drawGrayBars (binNo, y0, bandwidth, sUtilGrayCount, tUtilGrayCount, isBlack) {
+      var starterBin = binNo;
+      var grayCount = 0;
+      if (sUtilGrayCount > 0) {
+        ctx.fillStyle = theme['--selection-border-color'];
+        if(isBlack) {
+          ctx.fillStyle = theme['--selection-color'];
+        }
+        starterBin = binNo - sUtilGrayCount;
+        grayCount = sUtilGrayCount;
+      } else if (tUtilGrayCount > 0) {
+        ctx.fillStyle = theme['--text-color-softer'];
+        if(isBlack) {
+          ctx.fillStyle = theme['--disabled-color'];
+        }
+        starterBin = binNo - tUtilGrayCount;
+        grayCount = tUtilGrayCount;
+      }
+      var yy0 = y0;
+      if (isBlack) {
+        yy0 = y0 + 1;
+      }
+      var bands = bandwidth;
+      if (isBlack) {
+        bands = bandwidth - 2;
+      }
+      ctx.fillRect(starterBin, yy0, grayCount, bands);
+    }
+
+
+
     const bandwidth = this.yScale.bandwidth();
     for (const [location, data] of Object.entries(totalUtilization.locations)) {
       const y0 = this.yScale(location);
+      var sUtilBlackCount = 0;
+      var sUtilGrayCount = 0;
+      var tUtilBlackCount = 0;
+      var tUtilGrayCount = 0;
+      let blackStack = [];
+      let grayStack = [];
+      let yellowStack = [];
+      let lightYellowStack = [];
+      
       for (const [binNo, tUtil] of data.entries()) {
         const sUtil = selectionUtilization?.locations?.[location]?.[binNo];
-        // Which border to draw (if any)?
+
         if (sUtil > 0) {
-          ctx.fillStyle = theme['--selection-border-color']; //border color
-          ctx.fillRect(binNo, y0, 1, bandwidth);
-        } else if (tUtil > 0) {
-          ctx.fillStyle = theme['--text-color-softer'];
-          ctx.fillRect(binNo, y0, 1, bandwidth);
+          sUtilGrayCount += 1;
+        } else {
+          if(sUtilGrayCount > 0) {
+            lightYellowStack.push([binNo, sUtilGrayCount, 0]);
+            sUtilGrayCount = 0;
+          }
         }
 
-        // Which fill to draw (if any)?
-        if (sUtil >= 1) {
-          ctx.fillStyle = theme['--selection-color']; //main color
-          ctx.fillRect(binNo, y0 + 1, 1, bandwidth - 2);
-        } else if (tUtil >= 1) {
-          ctx.fillStyle = theme['--disabled-color'];
-          ctx.fillRect(binNo, y0 + 1, 1, bandwidth - 2);
+        if (tUtil > 0) {
+          tUtilGrayCount += 1;
+        } else {
+          if(tUtilGrayCount > 0) {
+            grayStack.push([binNo, 0, tUtilGrayCount]);
+            tUtilGrayCount = 0;
+          }
         }
+
+        if (sUtil >= 1) {
+          sUtilBlackCount += 1;
+        } else {
+          if(sUtilBlackCount > 0) {
+            yellowStack.push([binNo, sUtilBlackCount, 0]);
+            sUtilBlackCount = 0;
+          }
+        }
+
+        if (tUtil >= 1) {
+          tUtilBlackCount += 1;
+        } else {
+          if(tUtilBlackCount > 0) {
+            blackStack.push([binNo, 0, tUtilBlackCount]);
+            tUtilBlackCount = 0;
+          }
+        }
+      }
+
+      let binNo = data.length;
+      if(sUtilGrayCount > 0) {
+        lightYellowStack.push([binNo, sUtilGrayCount, 0]);
+        sUtilGrayCount = 0;
+      }
+
+      if(tUtilGrayCount > 0) {
+        grayStack.push([binNo, 0, tUtilGrayCount]);
+        tUtilGrayCount = 0;
+      }
+
+      if(sUtilBlackCount > 0) {
+        yellowStack.push([binNo, sUtilBlackCount, 0]);
+        sUtilBlackCount = 0;
+      }
+
+      if(tUtilBlackCount > 0) {
+        blackStack.push([binNo, 0, tUtilBlackCount]);
+        tUtilBlackCount = 0;
+      }
+
+      while (grayStack.length > 0) {
+        const [a, b, c] = grayStack.pop();
+        drawGrayBars (a, y0, bandwidth, b, c, false);
+      }
+
+      while (lightYellowStack.length > 0) {
+        const [a, b, c] = lightYellowStack.pop();
+        drawGrayBars (a, y0, bandwidth, b, c, false);
+      }
+
+      while (blackStack.length > 0) {
+        const [a, b, c] = blackStack.pop();
+        drawGrayBars (a, y0, bandwidth, b, c, true);
+      }
+
+      while (yellowStack.length > 0) {
+        const [a, b, c] = yellowStack.pop();
+        drawGrayBars (a, y0, bandwidth, b, c, true);
       }
     }
   }

@@ -9,8 +9,12 @@ import LineChartView from '../LineChartView/LineChartView.js';
 import IntervalHistogramView from '../IntervalHistogramView/IntervalHistogramView.js';
 import AggregatedGanttView from "../AggregatedGanttView/AggregatedGanttView.js";
 import DependencyTreeView from "../DependencyTreeView/DependencyTreeView.js";
+import MosaicGanttView from '../MosaicGanttView/MosaicGanttView.js';
+import VegaGanttView from '../VegaGanttView/VegaGanttView.js';
 
 const viewClassLookup = {
+  VegaGanttView,
+  MosaicGanttView,
   SelectionInfoView,
   TreeView,
   CodeView,

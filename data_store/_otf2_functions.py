@@ -1,11 +1,17 @@
 import copy
+import datetime
 import os
 import re
 import gc
+import time
+import uuid
+
 import diskcache
 import numpy as np
 from sortedcontainers import SortedList
 from intervaltree import Interval, IntervalTree
+
+from data_handler.DataCompStore import DataCompStore
 from .sparseUtilizationList import SparseUtilizationList
 from .dependencyTree import DependencyTreeNode
 from . import logToConsole
@@ -29,6 +35,10 @@ addAttrParser = re.compile(r'\(?"([^"]*)" <\d+>; [^;]*; ([^\)]*)')
 
 metricLineParser = re.compile(r'^METRIC\s+(\d+)\s+(\d+)\s+Metric:[\s\d,]+Values?: \("([^"]*)" <\d+>; [^;]*; ([^\)]*)')
 memInfoMetricParser = re.compile(r'^METRIC\s+(\d+)\s+(\d+)\s+Metric:[\s\d,]+Values?: \("meminfo:([^"]*)" <\d+>; [^;]*; ([^\)]*)')
+
+synthesized_events = False
+synthesize_vertical_events = 30
+synthesize_horizontal_events = 3
 
 def processEvent(self, datasetId, event):
     newR = seenR = 0
@@ -57,25 +67,36 @@ def processEvent(self, datasetId, event):
 async def processOtf2(self, datasetId, file, log=logToConsole):
     # Run each substep, with manual calls to python's garbage collector in
     # between
+    priorBuildTime = round(time.time() * 1000)
     await self.processRawTrace(datasetId, file, log)
     gc.collect()
     await self.combineIntervals(datasetId, log)
     gc.collect()
     await self.buildIntervalTree(datasetId, log)
+    # gc.collect()
+    # await self.connectIntervals(datasetId, log)
     gc.collect()
-    await self.connectIntervals(datasetId, log)
-    gc.collect()
+    priorSparseTime = round(time.time() * 1000)
     await self.buildSparseUtilizationLists(datasetId, log)
-    gc.collect()
-    await self.buildDependencyTree(datasetId, log)
+    # gc.collect()
+    # await self.buildDependencyTree(datasetId, log)
     gc.collect()
     self.finishLoadingSourceFile(datasetId, file.name)
+
+    postBuildTime = round(time.time() * 1000)
+    totalBuildTime = priorSparseTime - priorBuildTime
+    totalSATBuildTime = postBuildTime - priorBuildTime
+    print('Construction time: ', totalBuildTime, 'ms')
+    print('SAT Construction time: ', totalSATBuildTime, 'ms')
 
 async def processRawTrace(self, datasetId, file, log):
     # Set up database file for procMetrics
     idDir = os.path.join(self.dbDir, datasetId)
     procMetrics = self[datasetId]['procMetrics'] = diskcache.Index(os.path.join(idDir, 'procMetrics.diskCacheIndex'))
     procMetricList = self[datasetId]['info']['procMetricList'] = []
+
+    self.original_max_time = 0
+    self.original_max_location = 0
 
     # Temporary counters / lists for sorting
     numEvents = 0
@@ -98,6 +119,7 @@ async def processRawTrace(self, datasetId, file, log):
             continue
 
         if metricLineMatch is not None:
+            continue
             # This is a metric line
             location = metricLineMatch.group(1)
             timestamp = int(metricLineMatch.group(2))
@@ -139,10 +161,16 @@ async def processRawTrace(self, datasetId, file, log):
                 # Add to primitive / guid counts
                 newR += counts[0]
                 seenR += counts[1]
+                # if numEvents > 1000000:# 502174: # 8000000:
+                #     break
             currentEvent = {'metrics': {}}
             currentEvent['Event'] = eventLineMatch.group(1)
             currentEvent['Location'] = eventLineMatch.group(2)
             currentEvent['Timestamp'] = int(eventLineMatch.group(3))
+            if int(currentEvent['Location']) > self.original_max_location:
+                self.original_max_location = int(currentEvent['Location'])
+            if currentEvent['Timestamp'] > self.original_max_time:
+                self.original_max_time = currentEvent['Timestamp']
             attrs = eventLineMatch.group(4)
             for attrMatch in re.finditer(attrParsers[currentEvent['Event']], attrs):
                 currentEvent[attrMatch.group(1)] = attrMatch.group(2)
@@ -178,6 +206,7 @@ async def combineIntervals(self, datasetId, log):
     # Set up database file
     idDir = os.path.join(self.dbDir, datasetId)
     intervals = self[datasetId]['intervals'] = diskcache.Index(os.path.join(idDir, 'intervals.diskCacheIndex'))
+    newListedLocations = natural_sort(self.sortedEventsByLocation.keys())
 
     # Helper function for creating interval objects
     async def createNewInterval(event, lastEvent, intervalId):
@@ -201,10 +230,13 @@ async def combineIntervals(self, datasetId, log):
         return newInterval
 
     await log('Combining enter / leave events into intervals (.=2500 intervals)')
-    numIntervals = mismatchedIntervals = missingPrimitives = 0
+    self.numIntervals = mismatchedIntervals = missingPrimitives = 0
 
     # Keep track of the earliest and latest timestamps we see
     intervalDomain = [float('inf'), float('-inf')]
+
+    self.guid_mapper = dict()
+    self.guid_mapper["0"] = "0"
 
     # Combine the sorted enter / leave events into intervals
     for eventList in self.sortedEventsByLocation.values():
@@ -212,7 +244,7 @@ async def combineIntervals(self, datasetId, log):
         currentInterval = None
         for _, event in eventList:
             assert event is not None
-            intervalId = str(numIntervals)
+            intervalId = str(self.numIntervals)
             if event['Event'] == 'ENTER':
                 # check if there is an enter event in the stack, push a dummy leave event
                 if len(lastEventStack) > 0:
@@ -244,16 +276,46 @@ async def combineIntervals(self, datasetId, log):
                         mismatchedIntervals += 1
                         # Use the enter event's primitive name
                         currentInterval['Primitive'] = currentInterval['enter']['Primitive']
-                intervals[intervalId] = currentInterval
-                # Update intervalDomain
-                intervalDomain[0] = min(intervalDomain[0], currentInterval['enter']['Timestamp'])
-                intervalDomain[1] = max(intervalDomain[1], currentInterval['leave']['Timestamp'])
-                # Log that we've finished the finished interval
-                numIntervals += 1
-                if numIntervals % 2500 == 0:
-                    await log('.', end='')
-                if numIntervals % 100000 == 0:
-                    await log('processed %i intervals' % numIntervals)
+
+                async def updateGeneralInfo(newSynthesizedInterval):
+                    intervals[newSynthesizedInterval['intervalId']] = newSynthesizedInterval
+                    # Update intervalDomain
+                    intervalDomain[0] = min(intervalDomain[0], newSynthesizedInterval['enter']['Timestamp'])
+                    intervalDomain[1] = max(intervalDomain[1], newSynthesizedInterval['leave']['Timestamp'])
+                    # Log that we've finished the finished interval
+                    self.numIntervals += 1
+                    if self.numIntervals % 2500 == 0:
+                        await log('.', end='')
+                    if self.numIntervals % 100000 == 0:
+                        await log('processed %i intervals' % self.numIntervals)
+
+                await updateGeneralInfo(currentInterval)
+                if synthesized_events:
+                    for i in range(0,  synthesize_vertical_events+1):
+                        for j in range(0, synthesize_horizontal_events+1):
+                            guidString = '0' + '-' + str(i) + '-' + str(j)
+                            self.guid_mapper[guidString] = '0'
+                    for i in range(0,  synthesize_vertical_events+1):
+                        for j in range(0, synthesize_horizontal_events+1):
+                            if i == 0 and j == 0:
+                                continue
+                            nci = copy.deepcopy(currentInterval)
+                            nci["Location"] = str((self.original_max_location * i) + int(nci["Location"]))
+                            if nci["Location"] not in newListedLocations:
+                                newListedLocations.append(nci["Location"])
+                            nci["enter"]["Timestamp"] = nci["enter"]["Timestamp"] + (self.original_max_time * j)
+                            nci["leave"]["Timestamp"] = nci["leave"]["Timestamp"] + (self.original_max_time * j)
+
+                            guidString = nci["GUID"] + '-' + str(i) + '-' + str(j)
+                            self.guid_mapper[guidString] = self.guid_mapper.get(guidString, uuid.uuid4().hex)
+                            nci["GUID"] = self.guid_mapper[guidString]
+                            guidString = nci["Parent GUID"] + '-' + str(i) + '-' + str(j)
+                            self.guid_mapper[guidString] = self.guid_mapper.get(guidString, uuid.uuid4().hex)
+                            nci["Parent GUID"] = self.guid_mapper[guidString]
+
+                            nci["intervalId"] = str(self.numIntervals)
+                            await updateGeneralInfo(nci)
+                            nci = None
             currentInterval = None
         # Make sure there are no trailing ENTER events
         if len(lastEventStack) > 0:
@@ -267,9 +329,10 @@ async def combineIntervals(self, datasetId, log):
 
     # Store the full domain of the data in the datasets' info
     self[datasetId]['info']['intervalDomain'] = intervalDomain
-
+    self[datasetId]['info']['locationNames'] = newListedLocations
     await log('')
-    await log('Finished creating %i intervals; %i had no primitive name; %i had mismatching primitives (ENTER primitive used)' % (numIntervals, missingPrimitives, mismatchedIntervals))
+    await log('Finished creating %i intervals; %i had no primitive name; %i had mismatching primitives (ENTER primitive used)' % (self.numIntervals,
+                                                                                                                                  missingPrimitives, mismatchedIntervals))
 
 async def buildIntervalTree(self, datasetId, log):
     await log('Building IntervalTree index of intervals (.=2500 intervals)')
@@ -281,7 +344,8 @@ async def buildIntervalTree(self, datasetId, log):
             leave = intervalObj['leave']['Timestamp'] + 1
             # Need to add one because IntervalTree can't handle zero-length intervals
             # (and because IntervalTree is not inclusive of upper bounds in queries)
-
+            if enter == leave:
+                continue
             iTreeInterval = Interval(enter, leave, intervalId)
 
             count += 1
@@ -304,12 +368,12 @@ async def buildIntervalTree(self, datasetId, log):
 async def connectIntervals(self, datasetId, log=logToConsole):
     await log('Connecting intervals with the same GUID (.=2500 intervals)')
 
-    guids = {}
+    # guids = {}
     # TODO: using a simple dict piles up GUIDs and intervalIds in memory... if
     # this gets too big, a (REALLY slow) alternative to guids = {}:
     #
-    # idDir = os.path.join(self.dbDir, datasetId)
-    # guids = self.datasets[datasetId]['guids'] = diskcache.Index(os.path.join(idDir, 'guids.diskCacheIndex'))
+    idDir = os.path.join(self.dbDir, datasetId)
+    guids = self.datasets[datasetId]['guids'] = diskcache.Index(os.path.join(idDir, 'guids.diskCacheIndex'))
     #
     # ... also, I'm not totally sure that guids[guid].append(intervalId) below
     # even works correctly with a diskcache.Index; it might need the slower
@@ -330,7 +394,8 @@ async def connectIntervals(self, datasetId, log=logToConsole):
         else:
             if not guid in guids:
                 guids[guid] = []
-            guids[guid].append(intervalId)
+            # guids[guid].append(intervalId)
+            guids[guid] = guids[guid] + [intervalId]
 
         # Connect to most recent interval with the parent GUID
         parentGuid = intervalObj.get('Parent GUID', intervalObj['enter'].get('Parent GUID', None))
@@ -376,7 +441,8 @@ async def connectIntervals(self, datasetId, log=logToConsole):
 
 async def buildSparseUtilizationLists(self, datasetId, log=logToConsole):
     # create allSuls obj
-    allSuls = {'intervals': SparseUtilizationList(), 'metrics': dict(), 'primitives': dict(), 'intervalHistograms': dict()}
+    priorBuildTime = round(time.time() * 1000)
+    allSuls = {'intervals': SparseUtilizationList(), 'metrics': dict(), 'primitives': dict(), 'intervalHistograms': dict(), 'attribute': SparseUtilizationList()}
     intervalHistograms = dict()
     preMetricValue = dict()
     allLocations = set()
@@ -419,6 +485,11 @@ async def buildSparseUtilizationLists(self, datasetId, log=logToConsole):
         allSuls['primitives'][primitive_name].setIntervalAtLocation({'index': int(intervalObj['enter']['Timestamp']), 'counter': 1, 'util': 0, 'primitive': primitive_name}, loc)
         allSuls['primitives'][primitive_name].setIntervalAtLocation({'index': int(intervalObj['leave']['Timestamp']), 'counter': -1, 'util': 0, 'primitive': primitive_name}, loc)
 
+        allSuls['attribute'].setIntervalAtLocation({'index': int(intervalObj['enter']['Timestamp']), 'counter': 1*int(intervalObj['intervalId']), 'util': 0},
+        loc)
+        allSuls['attribute'].setIntervalAtLocation({'index': int(intervalObj['leave']['Timestamp']), 'counter': (-1)*int(intervalObj['intervalId']),
+                                                    'util': 0}, loc)
+
         # Create / update SparseUtilizationLists for any metrics
         updateSULForInterval(intervalObj['enter'], loc)
         updateSULForInterval(intervalObj['leave'], loc)
@@ -448,7 +519,7 @@ async def buildSparseUtilizationLists(self, datasetId, log=logToConsole):
 
     # Second pass to finish each SparseUtilizationList
     await log('Finalizing indexes')
-    flatSulList = [allSuls['intervals']] + list(allSuls['primitives'].values()) + list(allSuls['metrics'].values())
+    flatSulList = [allSuls['intervals']] + list(allSuls['primitives'].values()) + list(allSuls['metrics'].values()) + [allSuls['attribute']]
     for sul in flatSulList:
         sul.finalize(allLocations)
         await log('.', end='')
@@ -489,6 +560,9 @@ async def buildSparseUtilizationLists(self, datasetId, log=logToConsole):
     self[datasetId]['sparseUtilizationList'] = allSuls
     self[datasetId]['info']['intervalDurationDomain'] = intervalDurationDomainDict
 
+    postBuildTime = round(time.time() * 1000)
+    totalBuildTime = postBuildTime - priorBuildTime
+    print('time difference: ', totalBuildTime)
 
 async def buildDependencyTree(self, datasetId, log=logToConsole):
     def is_include_primitive_name(primitive: str):

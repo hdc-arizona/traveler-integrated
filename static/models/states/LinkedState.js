@@ -101,6 +101,8 @@ class LinkedState extends uki.utils.IntrospectableMixin(uki.Model) {
   async getAvailableViews () {
     const views = {
       SelectionInfoView: { status: VIEW_STATUS.AVAILABLE },
+      VegaGanttView: { status: VIEW_STATUS.UNAVAILABLE },
+      MosaicGanttView: { status: VIEW_STATUS.UNAVAILABLE },
       DependencyTreeView: { status: VIEW_STATUS.AVAILABLE },
       TreeView: { status: VIEW_STATUS.UNAVAILABLE },
       CodeView: { status: VIEW_STATUS.UNAVAILABLE, variants: [] }
@@ -132,11 +134,33 @@ class LinkedState extends uki.utils.IntrospectableMixin(uki.Model) {
       content: []
     };
 
-    // Start with the info view
-    if (availableViews.SelectionInfoView?.status !== VIEW_STATUS.UNAVAILABLE) {
+    layout.content.push({
+      type: 'component',
+      componentName: 'GanttView',
+      componentState: { datasetId: this.info.datasetId }
+    });
+
+    // // Start with the info view
+    // if (availableViews.SelectionInfoView?.status !== VIEW_STATUS.UNAVAILABLE) {
+    //   layout.content.push({
+    //     type: 'component',
+    //     componentName: 'SelectionInfoView',
+    //     componentState: { datasetId: this.info.datasetId }
+    //   });
+    // }
+
+    if (availableViews.VegaGanttView?.status !== VIEW_STATUS.UNAVAILABLE) {
       layout.content.push({
         type: 'component',
-        componentName: 'SelectionInfoView',
+        componentName: 'VegaGanttView',
+        componentState: { datasetId: this.info.datasetId }
+      });
+    }
+
+    if (availableViews.MosaicGanttView?.status !== VIEW_STATUS.UNAVAILABLE) {
+      layout.content.push({
+        type: 'component',
+        componentName: 'MosaicGanttView',
         componentState: { datasetId: this.info.datasetId }
       });
     }
@@ -226,12 +250,6 @@ class LinkedState extends uki.utils.IntrospectableMixin(uki.Model) {
         onclick: () => {
           uki.ui.showModal(new RenameModal({ dataset: this }));
         }
-      }, // Changes the dataset color according to user's choice
-      {
-        label: 'Change Dataset Color', 
-        onclick: () => {
-          uki.ui.showModal(new ChangeColorModal({ dataset: this }));
-        }
       },
       {
         label: 'Delete',
@@ -315,6 +333,8 @@ class LinkedState extends uki.utils.IntrospectableMixin(uki.Model) {
 
     return [
       this.createViewMenuEntry('Selection Info', 'SelectionInfoView', null, availableViews, openViews),
+      // this.createViewMenuEntry('Vega Gantt View', 'VegaGanttView', null, availableViews, openViews),
+      // this.createViewMenuEntry('Mosaic Gantt View', 'MosaicGanttView', null, availableViews, openViews),
       // this.createViewMenuEntry('Dependency Tree', 'DependencyTreeView', null, availableViews, openViews),
       // this.createViewMenuEntry('Tree', 'TreeView', null, availableViews, openViews),
       // Submenu for code views
@@ -353,26 +373,6 @@ class LinkedState extends uki.utils.IntrospectableMixin(uki.Model) {
    */
   async setLabelAndTags (newLabel = null, tagsToAdd = {}, tagsToRemove = {}) {
     const url = this.getUpdateUrl(newLabel, tagsToAdd, tagsToRemove);
-    await window.fetch(url, {
-      method: 'PUT'
-    });
-    await window.controller.refreshDatasets();
-  }
-
-  /**
-  * Construct a URL for updating a dataset's color
-  */
-  getUpdateColorUrl (newColor = null) {
-    newColor = newColor?.replace(/^\/*|\/*$/g, ''); // remove any leading or trailing slashes
-    newColor = encodeURIComponent(newColor || this.info.color);
-    return `/datasets/${this.info.datasetId}/info?color=${newColor}`; //returns the URL for the put command
-  }
-  
-  /**
-  * Update a dataset's color in the database
-  */
-  async setColor (newColor = null) {
-    const url = this.getUpdateColorUrl(newColor);
     await window.fetch(url, {
       method: 'PUT'
     });
