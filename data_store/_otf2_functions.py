@@ -260,8 +260,9 @@ async def combineIntervals(self, datasetId, log):
             # TODO: this seems to be triggered by recent distributed runs;
             # probably not a big deal as they're usually shudown_action events?
             await log('')
-            await log('\nWARNING: omitting trailing ENTER event (%s)' % lastEvent['Primitive'])
-
+            #await log('\nWARNING: omitting trailing ENTER event (%s)' % lastEvent['Primitive'])
+            # PATCH: 'lastEvent' is unbound here, so we use a placeholder string to prevent crashing
+            await log('\nWARNING: omitting trailing ENTER event (Unknown - lastEvent variable missing)')
     # Clean up temporary lists
     del self.sortedEventsByLocation
 
